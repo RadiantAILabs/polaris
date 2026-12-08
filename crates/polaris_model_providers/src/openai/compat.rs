@@ -10,7 +10,7 @@
 //! not rely on (or can recover), and only then parses the typed event. A field
 //! the adapter needs and cannot recover still fails with a parse error.
 
-use async_openai::error::OpenAIError;
+use super::provider::{MAX_BUFFERED_BYTES, MAX_TRACKED_ITEMS};
 use async_openai::types::responses::{Response, ResponseStreamEvent};
 use futures_core::Stream;
 use polaris_models::llm::GenerationError;
@@ -54,6 +54,8 @@ struct OutputIndexes {
     by_item_id: HashMap<String, u64>,
     /// Number of items added so far.
     items_added: u64,
+    /// Total bytes of retained item IDs.
+    id_bytes: usize,
     /// `output_index` of the most recent item.
     last: u64,
 }
@@ -74,7 +76,12 @@ impl OutputIndexes {
     }
 
     /// Records the `output_index` an event was given.
-    fn record(&mut self, event_type: &str, event: &Map<String, Value>, index: u64) {
+    fn record(
+        &mut self,
+        event_type: &str,
+        event: &Map<String, Value>,
+        index: u64,
+    ) -> Result<(), GenerationError> {
         if event_type == "response.output_item.added" {
             self.items_added = self.items_added.max(index.saturating_add(1));
             if let Some(id) = event
@@ -82,10 +89,21 @@ impl OutputIndexes {
                 .and_then(|item| item.get("id"))
                 .and_then(Value::as_str)
             {
+                if !self.by_item_id.contains_key(id) {
+                    if self.by_item_id.len() >= MAX_TRACKED_ITEMS
+                        || id.len() > MAX_BUFFERED_BYTES - self.id_bytes
+                    {
+                        return Err(GenerationError::InvalidResponse(
+                            "Responses stream item bookkeeping exceeds its limit".to_owned(),
+                        ));
+                    }
+                    self.id_bytes += id.len();
+                }
                 self.by_item_id.insert(id.to_owned(), index);
             }
         }
         self.last = index;
+        Ok(())
     }
 }
 
@@ -125,7 +143,7 @@ fn parse_event(
                 index
             }
         };
-        indexes.record(&event_type, event, index);
+        indexes.record(&event_type, event, index)?;
     }
     if event_type.starts_with("response.content_part")
         || event_type == "response.output_text.delta"
@@ -297,7 +315,7 @@ impl<S> LenientEvents<S> {
 
 impl<S> Stream for LenientEvents<S>
 where
-    S: Stream<Item = Result<Value, OpenAIError>> + Unpin,
+    S: Stream<Item = Result<Value, GenerationError>> + Unpin,
 {
     type Item = Result<ResponseStreamEvent, GenerationError>;
 
@@ -311,7 +329,7 @@ where
                     Err(err) => return Poll::Ready(Some(Err(err))),
                 },
                 Poll::Ready(Some(Err(err))) => {
-                    return Poll::Ready(Some(Err(super::provider::convert_error(err))));
+                    return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
@@ -518,17 +536,19 @@ mod tests {
 
     #[tokio::test]
     async fn lenient_events_propagates_parse_and_upstream_errors() {
-        use async_openai::error::ApiError;
+        use async_openai::error::{ApiError, OpenAIError};
         use futures_util::StreamExt;
 
         let inner = futures_util::stream::iter(vec![
             Ok(json!({ "type": "response.output_text.delta" })),
-            Err(OpenAIError::ApiError(ApiError {
-                message: "upstream failure".to_owned(),
-                r#type: None,
-                param: None,
-                code: None,
-            })),
+            Err(super::super::provider::convert_error(
+                OpenAIError::ApiError(ApiError {
+                    message: "upstream failure".to_owned(),
+                    r#type: None,
+                    param: None,
+                    code: None,
+                }),
+            )),
             Ok(json!(["private event content"])),
         ]);
         let mut events = LenientEvents::new(inner);

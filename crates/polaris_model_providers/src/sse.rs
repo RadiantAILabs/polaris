@@ -4,10 +4,13 @@
 //! Follows the SSE line rules: lines end in `\n` or `\r\n` (a lone `\r` as a
 //! line ending is not supported), a blank line ends an event, lines that start
 //! with `:` are comments, and several `data` lines in one event are joined with
-//! `\n`. The `event`, `id` and `retry` fields are ignored: the JSON payload says
-//! what an event is.
+//! `\n`. The `id` and `retry` fields are ignored. The `event` field is used
+//! only when opting into skipping named keepalive events; otherwise the JSON
+//! payload says what an event is.
+//! Responses opts into CR line endings, an initial BOM and discarding unfinished
+//! events at EOF; the default framing remains unchanged for existing consumers.
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use core::fmt::Display;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -27,6 +30,14 @@ const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// per line, not per chunk.
 pub(crate) struct SseDataStream<S> {
     inner: S,
+    /// Unprocessed part of the current network chunk. Read only up to the
+    /// next event, rather than queueing every event in a chunk.
+    chunk: Bytes,
+    /// Opt into Responses line/EOF rules and named keepalive filtering.
+    responses_framing: bool,
+    first_line: bool,
+    skip_lf: bool,
+    keepalive: bool,
     /// Bytes of the line being read.
     line: Vec<u8>,
     /// `data` lines of the event being read, joined with `\n`.
@@ -42,6 +53,11 @@ impl<S> SseDataStream<S> {
     pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
+            chunk: Bytes::new(),
+            responses_framing: false,
+            first_line: true,
+            skip_lf: false,
+            keepalive: false,
             line: Vec::new(),
             event_data: None,
             pending: VecDeque::new(),
@@ -49,16 +65,26 @@ impl<S> SseDataStream<S> {
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            // After a failure nothing more is read, so no event follows the
-            // error in the output.
-            if self.finished {
-                return;
+    /// Preserve Responses framing and keepalive handling without changing other providers.
+    #[cfg(feature = "openai")]
+    pub(crate) fn for_responses(mut self) -> Self {
+        self.responses_framing = true;
+        self
+    }
+
+    fn push_bytes(&mut self) {
+        while let Some(&byte) = self.chunk.first() {
+            self.chunk.advance(1);
+            if self.responses_framing && core::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                continue;
             }
-            if byte == b'\n' {
+            if byte == b'\n' || (self.responses_framing && byte == b'\r') {
+                self.skip_lf = self.responses_framing && byte == b'\r';
                 let line = core::mem::take(&mut self.line);
                 self.handle_line(&line);
+                if !self.pending.is_empty() || self.finished {
+                    return;
+                }
             } else {
                 self.line.push(byte);
                 if self.line.len() > MAX_EVENT_BYTES {
@@ -71,6 +97,11 @@ impl<S> SseDataStream<S> {
     }
 
     fn handle_line(&mut self, line: &[u8]) {
+        let line = if self.responses_framing && core::mem::take(&mut self.first_line) {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+        } else {
+            line
+        };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             self.dispatch();
@@ -87,10 +118,13 @@ impl<S> SseDataStream<S> {
             }
         };
         let (field, value) = text.split_once(':').unwrap_or((text, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if field == "event" && self.responses_framing {
+            self.keepalive = value == "keepalive";
+        }
         if field != "data" {
             return;
         }
-        let value = value.strip_prefix(' ').unwrap_or(value);
         match &mut self.event_data {
             Some(data) => {
                 if data.len() + value.len() >= MAX_EVENT_BYTES {
@@ -105,9 +139,12 @@ impl<S> SseDataStream<S> {
     }
 
     fn dispatch(&mut self) {
-        if let Some(data) = self.event_data.take() {
+        if let Some(data) = self.event_data.take()
+            && !self.keepalive
+        {
             self.pending.push_back(Ok(data));
         }
+        self.keepalive = false;
     }
 
     fn fail(&mut self, message: &str) {
@@ -120,6 +157,12 @@ impl<S> SseDataStream<S> {
     /// Reads what is left when the byte stream ends: an unterminated last line
     /// and an event with no closing blank line still count.
     fn finish(&mut self) {
+        if self.responses_framing {
+            self.line.clear();
+            self.event_data = None;
+            self.finished = true;
+            return;
+        }
         if !self.line.is_empty() {
             let line = core::mem::take(&mut self.line);
             self.handle_line(&line);
@@ -145,8 +188,12 @@ where
             if this.finished {
                 return Poll::Ready(None);
             }
+            if !this.chunk.is_empty() {
+                this.push_bytes();
+                continue;
+            }
             match Pin::new(&mut this.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(bytes))) => this.push_bytes(&bytes),
+                Poll::Ready(Some(Ok(bytes))) => this.chunk = bytes,
                 Poll::Ready(Some(Err(err))) => {
                     // Events completed before the failure are handed out first.
                     this.finished = true;
@@ -216,6 +263,64 @@ mod tests {
     async fn dispatches_an_unterminated_last_event() {
         let items = read(vec![ok("data: first\n\ndata: last")]).await;
         assert_eq!(payloads(items), ["first", "last"]);
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn responses_framing_survives_every_chunk_boundary() {
+        for ending in ["\r", "\r\n", "\n"] {
+            let wire = format!(
+                "\u{feff}: comment{ending}data: hé{ending}data: two{ending}{ending}data: last{ending}{ending}data: unfinished{ending}"
+            );
+            let bytes = wire.as_bytes();
+            for split in 0..=bytes.len() {
+                let chunks = vec![
+                    Ok::<_, String>(Bytes::copy_from_slice(&bytes[..split])),
+                    Ok(Bytes::copy_from_slice(&bytes[split..])),
+                ];
+                let items = SseDataStream::new(futures_util::stream::iter(chunks))
+                    .for_responses()
+                    .collect()
+                    .await;
+                assert_eq!(payloads(items), ["hé\ntwo", "last"], "{ending:?}, {split}");
+            }
+            let chunks = bytes
+                .iter()
+                .map(|byte| Ok::<_, String>(Bytes::copy_from_slice(&[*byte])));
+            let items = SseDataStream::new(futures_util::stream::iter(chunks))
+                .for_responses()
+                .collect()
+                .await;
+            assert_eq!(payloads(items), ["hé\ntwo", "last"]);
+        }
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn responses_discards_incomplete_events_at_eof() {
+        for tail in [
+            "data: unfinished",
+            "data: unfinished\n",
+            "data: unfinished\r\n",
+        ] {
+            let items = SseDataStream::new(futures_util::stream::iter(vec![ok(tail)]))
+                .for_responses()
+                .collect()
+                .await;
+            assert!(payloads(items).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn default_framing_keeps_legacy_cr_bom_and_eof_behavior() {
+        assert_eq!(
+            payloads(read(vec![ok("data: one\rdata: two\r\r")]).await),
+            ["one\rdata: two\r"]
+        );
+        assert_eq!(
+            payloads(read(vec![ok("\u{feff}data: ignored\n\ndata: last")]).await),
+            ["last"]
+        );
     }
 
     #[tokio::test]

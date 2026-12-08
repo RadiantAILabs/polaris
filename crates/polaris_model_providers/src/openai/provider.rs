@@ -3,7 +3,7 @@
 use super::compat;
 use crate::pricing::PriceStore;
 use crate::schema::normalize_schema_for_strict_mode;
-use async_openai::config::OpenAIConfig;
+use async_openai::config::{Config, OpenAIConfig};
 use async_openai::error::OpenAIError;
 use async_openai::types::responses::{
     CreateResponseArgs, EasyInputContent, EasyInputMessage, FunctionCallOutput,
@@ -24,9 +24,17 @@ use polaris_models::llm::{
 };
 use std::collections::{HashMap, VecDeque};
 
+mod transport;
+
+/// Bounds held arguments, refusal text and item IDs across small events.
+pub(super) const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+/// Bounds per-stream bookkeeping even when every event has empty strings.
+pub(super) const MAX_TRACKED_ITEMS: usize = 1024;
+
 /// `OpenAI` [`LlmProvider`] implementation using the Responses API.
 pub struct OpenAiProvider {
-    client: async_openai::Client<OpenAIConfig>,
+    client: reqwest::Client,
+    config: OpenAIConfig,
     pricing: PriceStore,
     store: Option<bool>,
 }
@@ -41,8 +49,11 @@ impl OpenAiProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         let config = OpenAIConfig::new().with_api_key(api_key);
+        let base_url = config.api_base().trim_end_matches('/').to_owned();
+        let config = config.with_api_base(base_url);
         Self {
-            client: async_openai::Client::with_config(config),
+            client: reqwest::Client::new(),
+            config,
             pricing: PriceStore::builtin(),
             store: None,
         }
@@ -52,13 +63,9 @@ impl OpenAiProvider {
     /// The configured server receives the API key. Trailing slashes are ignored.
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into();
-        let config = self
-            .client
-            .config()
-            .clone()
-            .with_api_base(base_url.trim_end_matches('/'));
-        self.client = async_openai::Client::with_config(config);
+        self.config = self
+            .config
+            .with_api_base(base_url.into().trim_end_matches('/'));
         self
     }
 
@@ -143,18 +150,13 @@ impl LlmProvider for OpenAiProvider {
         let body = request_body(model, &request, false, self.store)?;
         // Parse the raw JSON leniently, so servers other than `OpenAI` that
         // leave out optional-in-practice fields still work.
-        let raw: serde_json::Value = self
-            .client
-            .responses()
-            .create_byot(body)
-            .await
-            .map_err(convert_error)?;
+        let raw = self.generate_raw(&body).await?;
         convert_response(compat::parse_response(raw)?)
     }
 
     /// Streams a response from the `OpenAI` Responses API.
     ///
-    /// Uses `async_openai` for the HTTP request and SSE framing, but parses
+    /// Uses bounded HTTP body reads and SSE framing, and parses
     /// each event leniently, so Responses API servers other than `OpenAI`
     /// that leave out fields or send extra event types still work. An
     /// `OpenAiStreamAdapter` (private) converts the parsed
@@ -169,14 +171,9 @@ impl LlmProvider for OpenAiProvider {
     /// function calls whose identity is still missing when the item or response ends.
     /// Returns [`GenerationError::Json`] if required event fields cannot be parsed.
     async fn stream(&self, model: &str, request: LlmRequest) -> Result<LlmStream, GenerationError> {
-        // The raw-JSON (`byot`) call does not set the stream flag itself.
+        // Set the stream flag explicitly on the raw JSON request.
         let body = request_body(model, &request, true, self.store)?;
-        let raw_stream = self
-            .client
-            .responses()
-            .create_stream_byot::<_, serde_json::Value>(body)
-            .await
-            .map_err(convert_error)?;
+        let raw_stream = self.stream_raw(&body);
 
         Ok(Box::pin(OpenAiStreamAdapter::new(
             compat::LenientEvents::new(raw_stream),
@@ -188,8 +185,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn endpoint(&self) -> Option<String> {
-        use async_openai::config::Config;
-        Some(self.client.config().api_base().to_string())
+        Some(self.config.api_base().to_string())
     }
 }
 
@@ -715,6 +711,10 @@ struct OpenAiStreamAdapter<S> {
     /// `call_id`, by `output_index`. Some Responses API servers send the
     /// identity only in `output_item.done`, so the block is held until then.
     held_calls: HashMap<u32, HeldCall>,
+    /// Bytes held across calls and refusal deltas, including argument metadata.
+    buffered_bytes: usize,
+    /// A size limit failed. Drain the error, then stop polling the source.
+    stopped: bool,
 }
 
 /// A function call held until its `output_item.done` event.
@@ -730,6 +730,19 @@ struct HeldCall {
     arguments: Vec<String>,
 }
 
+impl HeldCall {
+    fn buffered_size(&self) -> usize {
+        self.id.len()
+            + self.name.len()
+            + self.call_id.len()
+            + self
+                .arguments
+                .iter()
+                .map(|argument| argument.len() + size_of::<String>())
+                .sum::<usize>()
+    }
+}
+
 impl<S> OpenAiStreamAdapter<S> {
     fn new(inner: S) -> Self {
         Self {
@@ -739,7 +752,38 @@ impl<S> OpenAiStreamAdapter<S> {
             pending: VecDeque::new(),
             refusal: None,
             held_calls: HashMap::new(),
+            buffered_bytes: 0,
+            stopped: false,
         }
+    }
+
+    fn fail_limit(&mut self) {
+        self.stopped = true;
+        self.held_calls.clear();
+        self.refusal = None;
+        self.block_indices.clear();
+        self.pending.push_back(Err(GenerationError::InvalidResponse(
+            "Responses stream retained state exceeds its limit".to_owned(),
+        )));
+    }
+
+    fn reserve_buffer(&mut self, bytes: usize) -> bool {
+        if bytes > MAX_BUFFERED_BYTES - self.buffered_bytes {
+            self.fail_limit();
+            return false;
+        }
+        self.buffered_bytes += bytes;
+        true
+    }
+
+    fn next_index(&mut self) -> Option<u32> {
+        if self.next_block_index as usize >= MAX_TRACKED_ITEMS {
+            self.fail_limit();
+            return None;
+        }
+        let index = self.next_block_index;
+        self.next_block_index += 1;
+        Some(index)
     }
 
     /// Emits a held function call once `output_item.done` supplies its
@@ -767,8 +811,9 @@ impl<S> OpenAiStreamAdapter<S> {
             return;
         }
 
-        let index = self.next_block_index;
-        self.next_block_index += 1;
+        let Some(index) = self.next_index() else {
+            return;
+        };
         self.pending.push_back(Ok(StreamEvent::ContentBlockStart {
             index,
             block: ContentBlockStartData::ToolCall {
@@ -795,12 +840,11 @@ impl<S> OpenAiStreamAdapter<S> {
     }
 
     /// Assigns the next block index for the given `(output_index, content_index)`.
-    fn assign_block_index(&mut self, output_index: u32, content_index: u32) -> u32 {
-        let idx = self.next_block_index;
-        self.next_block_index += 1;
+    fn assign_block_index(&mut self, output_index: u32, content_index: u32) -> Option<u32> {
+        let idx = self.next_index()?;
         self.block_indices
             .insert((output_index, content_index), idx);
-        idx
+        Some(idx)
     }
 
     /// Looks up a previously assigned block index.
@@ -847,7 +891,10 @@ impl<S> OpenAiStreamAdapter<S> {
                     OutputContent::Refusal(_) => return false,
                     OutputContent::ReasoningText(_) => ContentBlockStartData::Reasoning,
                 };
-                let index = self.assign_block_index(event.output_index, event.content_index);
+                let Some(index) = self.assign_block_index(event.output_index, event.content_index)
+                else {
+                    return true;
+                };
                 self.pending
                     .push_back(Ok(StreamEvent::ContentBlockStart { index, block }));
                 true
@@ -879,20 +926,31 @@ impl<S> OpenAiStreamAdapter<S> {
                     OutputItem::FunctionCall(ref call)
                         if call.name.is_empty() || call.call_id.is_empty() =>
                     {
-                        self.held_calls.insert(
-                            event.output_index,
-                            HeldCall {
-                                id: call.id.clone().unwrap_or_default(),
-                                name: call.name.clone(),
-                                call_id: call.call_id.clone(),
-                                arguments: Vec::new(),
-                            },
-                        );
+                        if let Some(old) = self.held_calls.remove(&event.output_index) {
+                            self.buffered_bytes -= old.buffered_size();
+                        }
+                        let held = HeldCall {
+                            id: call.id.clone().unwrap_or_default(),
+                            name: call.name.clone(),
+                            call_id: call.call_id.clone(),
+                            arguments: Vec::new(),
+                        };
+                        if self.held_calls.len() >= MAX_TRACKED_ITEMS {
+                            self.fail_limit();
+                            return true;
+                        }
+                        if !self.reserve_buffer(held.buffered_size()) {
+                            return true;
+                        }
+                        self.held_calls.insert(event.output_index, held);
                         false
                     }
                     OutputItem::FunctionCall(ref call) => {
-                        let index =
-                            self.assign_block_index(event.output_index, FUNCTION_CALL_CONTENT_IDX);
+                        let Some(index) =
+                            self.assign_block_index(event.output_index, FUNCTION_CALL_CONTENT_IDX)
+                        else {
+                            return true;
+                        };
                         self.pending.push_back(Ok(StreamEvent::ContentBlockStart {
                             index,
                             block: ContentBlockStartData::ToolCall {
@@ -911,6 +969,11 @@ impl<S> OpenAiStreamAdapter<S> {
                 }
             }
             ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
+                if self.held_calls.contains_key(&event.output_index)
+                    && !self.reserve_buffer(event.delta.len() + size_of::<String>())
+                {
+                    return true;
+                }
                 if let Some(held) = self.held_calls.get_mut(&event.output_index) {
                     held.arguments.push(event.delta);
                     false
@@ -932,6 +995,7 @@ impl<S> OpenAiStreamAdapter<S> {
                 if let OutputItem::FunctionCall(ref call) = event.item
                     && let Some(held) = self.held_calls.remove(&event.output_index)
                 {
+                    self.buffered_bytes -= held.buffered_size();
                     self.release_held_call(held, call);
                     return true;
                 }
@@ -949,7 +1013,10 @@ impl<S> OpenAiStreamAdapter<S> {
 
             // ── Reasoning (summary) ─────────────────────────────────────
             ResponseStreamEvent::ResponseReasoningSummaryPartAdded(event) => {
-                let index = self.assign_block_index(event.output_index, event.summary_index);
+                let Some(index) = self.assign_block_index(event.output_index, event.summary_index)
+                else {
+                    return true;
+                };
                 self.pending.push_back(Ok(StreamEvent::ContentBlockStart {
                     index,
                     block: ContentBlockStartData::Reasoning,
@@ -979,6 +1046,9 @@ impl<S> OpenAiStreamAdapter<S> {
 
             // ── Refusal ─────────────────────────────────────────────────
             ResponseStreamEvent::ResponseRefusalDelta(event) => {
+                if !self.reserve_buffer(event.delta.len()) {
+                    return true;
+                }
                 self.refusal
                     .get_or_insert_with(String::new)
                     .push_str(&event.delta);
@@ -986,6 +1056,7 @@ impl<S> OpenAiStreamAdapter<S> {
             }
             ResponseStreamEvent::ResponseRefusalDone(_) => {
                 if let Some(refusal) = self.refusal.take() {
+                    self.buffered_bytes -= refusal.len();
                     self.pending
                         .push_back(Err(GenerationError::Refusal(refusal)));
                     true
@@ -1111,6 +1182,9 @@ where
             return Poll::Ready(Some(event));
         }
 
+        if this.stopped {
+            return Poll::Ready(None);
+        }
         loop {
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(raw))) => {
@@ -1929,7 +2003,7 @@ mod tests {
             json!({ "type": "response.output_item.done", "output_index": 3,
                 "item": { "type": "function_call", "name": "tool_a" } }),
         ];
-        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, OpenAIError>));
+        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, GenerationError>));
         let events: Vec<_> = OpenAiStreamAdapter::new(compat::LenientEvents::new(inner))
             .map(|event| event.expect("held call should convert"))
             .collect()
@@ -1994,7 +2068,7 @@ mod tests {
                     "item": { "type": "function_call", "id": "fc_b" } }),
                 json!({ "type": event_type, "response": {} }),
             ];
-            let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, OpenAIError>));
+            let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, GenerationError>));
             let events: Vec<_> = OpenAiStreamAdapter::new(compat::LenientEvents::new(inner))
                 .collect()
                 .await;
@@ -2020,7 +2094,7 @@ mod tests {
             json!({ "type": "response.incomplete", "response": {} }),
             json!({ "type": "error" }),
         ];
-        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, OpenAIError>));
+        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, GenerationError>));
         let events: Vec<_> = OpenAiStreamAdapter::new(compat::LenientEvents::new(inner))
             .collect()
             .await;
@@ -2080,7 +2154,7 @@ mod tests {
                 },
             }),
         ];
-        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, OpenAIError>));
+        let inner = futures_util::stream::iter(raw.into_iter().map(Ok::<_, GenerationError>));
         let adapter = OpenAiStreamAdapter::new(compat::LenientEvents::new(inner));
         let events: Vec<StreamEvent> = adapter
             .map(|event| event.expect("stream event should convert"))

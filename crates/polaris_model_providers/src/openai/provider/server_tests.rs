@@ -464,13 +464,15 @@ async fn response_storage_rejection_is_returned_by_generate_and_stream() {
             ..Default::default()
         };
         let error = if streaming {
-            match within(provider.stream("compatible-model", request)).await {
-                Err(err) => err,
-                Ok(mut stream) => within(stream.next())
-                    .await
-                    .expect("a rejected stream must report an error")
-                    .expect_err("a rejected stream must not yield a successful event"),
-            }
+            let mut stream = within(provider.stream("compatible-model", request))
+                .await
+                .expect("HTTP setup failures must be yielded through the stream");
+            let error = within(stream.next())
+                .await
+                .expect("a rejected stream must report an error")
+                .expect_err("a rejected stream must not yield a successful event");
+            assert!(within(stream.next()).await.is_none());
+            error
         } else {
             within(provider.generate("compatible-model", request))
                 .await
@@ -480,6 +482,10 @@ async fn response_storage_rejection_is_returned_by_generate_and_stream() {
             matches!(&error, GenerationError::Provider { message, .. } if message.contains(rejection)),
             "expected the backend's policy rejection, got {error:?}"
         );
+        assert!(
+            matches!(&error, GenerationError::Provider { source: Some(source), .. }
+            if source.downcast_ref::<OpenAIError>().is_some())
+        );
         let body = server.request_body().await;
         assert_eq!(body["store"], true, "{body}");
         assert_eq!(
@@ -488,6 +494,102 @@ async fn response_storage_rejection_is_returned_by_generate_and_stream() {
             "{body}"
         );
     }
+}
+
+#[tokio::test]
+async fn streaming_validates_status_and_content_type_on_first_poll() {
+    for (status, mime) in [
+        ("204 No Content", "text/event-stream"),
+        ("201 Created", "text/event-stream"),
+        ("200 OK", "text/html"),
+        ("200 OK", "application/json"),
+        ("200 OK", "text/event-streaming"),
+    ] {
+        let mut server = Server::with_status(status, mime, "{}".to_owned()).await;
+        let mut stream = within(server.provider().stream("model", LlmRequest::default()))
+            .await
+            .expect("setup errors belong to the stream");
+        assert!(
+            matches!(
+                within(stream.next()).await,
+                Some(Err(GenerationError::InvalidResponse(_)))
+            ),
+            "{status}, {mime}"
+        );
+        assert!(within(stream.next()).await.is_none());
+        server.request_body().await;
+    }
+    let body = "\u{feff}data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\"}}\r\rdata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\r\r";
+    for mime in ["text/event-stream", "TEXT/Event-Stream; charset=UTF-8"] {
+        let mut server = Server::start(mime, body.to_owned()).await;
+        let mut stream = within(server.provider().stream("model", LlmRequest::default()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            within(stream.next()).await,
+            Some(Ok(StreamEvent::ContentBlockStart { .. }))
+        ));
+        assert!(matches!(within(stream.next()).await,
+            Some(Ok(StreamEvent::ContentBlockDelta { delta: ContentBlockDelta::Text(text), .. })) if text == "hi"));
+        assert!(within(stream.next()).await.is_none());
+        server.request_body().await;
+    }
+}
+
+#[tokio::test]
+async fn streaming_yields_request_and_json_errors() {
+    let provider = OpenAiProvider::new("test").with_base_url("://invalid");
+    let mut stream = within(provider.stream("model", LlmRequest::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(stream.next()).await,
+        Some(Err(GenerationError::Http(_)))
+    ));
+    assert!(within(stream.next()).await.is_none());
+
+    let mut server = Server::start("text/event-stream", "data: invalid\n\n".to_owned()).await;
+    let mut stream = within(server.provider().stream("model", LlmRequest::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(stream.next()).await,
+        Some(Err(GenerationError::Json(_)))
+    ));
+    assert!(within(stream.next()).await.is_none());
+    server.request_body().await;
+}
+
+#[tokio::test]
+async fn streaming_does_not_repost_after_partial_data_and_read_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = OpenAiProvider::new("test")
+        .with_base_url(format!("http://{}/v1", listener.local_addr().unwrap()));
+    // Returning a stream must not wait for the server to send headers.
+    let mut stream = within(provider.stream("model", LlmRequest::default()))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_body(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n").await.unwrap();
+        socket.shutdown().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a partial Responses POST must not be replayed"
+        );
+    });
+    assert!(within(stream.next()).await.unwrap().is_ok());
+    assert!(matches!(within(stream.next()).await,
+        Some(Ok(StreamEvent::ContentBlockDelta { delta: ContentBlockDelta::Text(text), .. })) if text == "hi"));
+    assert!(matches!(
+        within(stream.next()).await,
+        Some(Err(GenerationError::Http(_)))
+    ));
+    assert!(within(stream.next()).await.is_none());
+    within(task).await.unwrap();
 }
 
 #[tokio::test]
