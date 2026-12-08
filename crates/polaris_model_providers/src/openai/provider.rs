@@ -1199,7 +1199,8 @@ mod tests {
 
     #[test]
     fn endpoint_returns_the_configured_api_base() {
-        let provider = OpenAiProvider::new("test-key").with_base_url("https://proxy.example.com/v1");
+        let provider =
+            OpenAiProvider::new("test-key").with_base_url("https://proxy.example.com/v1");
         assert_eq!(
             provider.endpoint(),
             Some("https://proxy.example.com/v1".to_string()),
