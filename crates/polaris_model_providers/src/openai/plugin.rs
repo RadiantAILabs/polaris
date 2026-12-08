@@ -14,10 +14,10 @@ use polaris_system::plugin::{Extends, Plugin};
 /// [`ModelRegistry::llm`](polaris_models::ModelRegistry::llm) under
 /// the `openai/<model>` identifier.
 ///
-/// The provider also works with other servers that implement the Responses
-/// API: set the `OPENAI_BASE_URL` environment variable to the server's base
-/// URL before the plugin is built. See
-/// [OpenAI and compatible servers](https://github.com/RadiantAILabs/polaris/blob/main/docs/reference/model-providers.md#openai-and-compatible-servers).
+/// For a compatible Responses server, choose its URL with
+/// [`with_base_url`](Self::with_base_url) or `OPENAI_BASE_URL`. Use
+/// [`with_store(false)`](Self::with_store) to disable saved Responses objects.
+/// See [OpenAI and compatible servers](https://github.com/RadiantAILabs/polaris/blob/main/docs/reference/model-providers.md#openai-and-compatible-servers).
 ///
 /// # Resources Provided
 ///
@@ -44,6 +44,9 @@ use polaris_system::plugin::{Extends, Plugin};
 ///   with the [`ModelRegistry`], which is a mutable resource during the
 ///   `build()` phase. The `Extends<ModelRegistry>` build param has the
 ///   resolver guarantee the registry is present and provider-ordered.
+/// - The registered provider uses the configured endpoint and sends the selected
+///   `store` value on both generation and streaming requests. By default the
+///   Responses server chooses its own storage behavior.
 /// - **Pricing:** the registered provider uses [`PriceStore::builtin`] by
 ///   default — the built-in price table, with no network access and no file
 ///   reads or writes. [`with_pricing_store`](Self::with_pricing_store) opts
@@ -71,7 +74,11 @@ use polaris_system::plugin::{Extends, Plugin};
 /// # use polaris_system::server::Server;
 /// let mut server = Server::new();
 /// server.add_plugins(ModelsPlugin);
-/// server.add_plugins(OpenAiPlugin::from_env("OPENAI_API_KEY"));
+/// server.add_plugins(
+///     OpenAiPlugin::from_env("OPENAI_API_KEY")
+///         .with_base_url("https://api.openai.com/v1")
+///         .with_store(false),
+/// );
 /// ```
 pub struct OpenAiPlugin {
     api_key: String,
@@ -107,6 +114,7 @@ impl OpenAiPlugin {
     }
 
     /// Sets the Responses API base URL, overriding `OPENAI_BASE_URL`.
+    /// The configured server receives the API key. Trailing slashes are ignored.
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
@@ -231,9 +239,37 @@ mod tests {
 
     #[tokio::test]
     async fn registered_provider_posts_with_the_selected_response_storage_policy() {
+        // Isolate the SDK environment override from tests running in parallel.
+        const CHILD: &str = "POLARIS_TEST_OPENAI_BASE_PRECEDENCE";
+        const ENV_BASE: &str = "http://127.0.0.1:1/environment-base";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "openai::plugin::tests::registered_provider_posts_with_the_selected_response_storage_policy"])
+                .env(CHILD, "1")
+                .env("OPENAI_BASE_URL", ENV_BASE)
+                .output()
+                .expect("start isolated test process");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let default_server = server_with(OpenAiPlugin::new("test-key")).await;
+        let default_provider = default_server
+            .get_global::<ModelRegistry>()
+            .unwrap()
+            .llm_provider("openai")
+            .unwrap();
+        assert_eq!(default_provider.endpoint().as_deref(), Some(ENV_BASE));
+
         for store in [None, Some(false), Some(true)] {
             let mut backend = ResponsesServer::json_response().await;
-            let mut plugin = OpenAiPlugin::new("test-key").with_base_url(&backend.base_url);
+            let mut plugin =
+                OpenAiPlugin::new("test-key").with_base_url(format!("{}/", backend.base_url));
             if let Some(value) = store {
                 plugin = plugin.with_store(value);
             }

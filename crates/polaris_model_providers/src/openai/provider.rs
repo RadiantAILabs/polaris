@@ -48,16 +48,31 @@ impl OpenAiProvider {
         }
     }
 
-    /// Sets the Responses API base URL, overriding the SDK's environment default.
+    /// Sets the Responses API base URL, overriding `OPENAI_BASE_URL`.
+    /// The configured server receives the API key. Trailing slashes are ignored.
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        let config = self.client.config().clone().with_api_base(base_url);
+        let base_url = base_url.into();
+        let config = self
+            .client
+            .config()
+            .clone()
+            .with_api_base(base_url.trim_end_matches('/'));
         self.client = async_openai::Client::with_config(config);
         self
     }
 
     /// Sets the Responses API `store` field for generation and streaming.
     /// By default the field is omitted and the server applies its own default.
+    ///
+    /// ```no_run
+    /// use polaris_model_providers::openai::OpenAiProvider;
+    ///
+    /// let provider = OpenAiProvider::new(std::env::var("OPENAI_API_KEY")?)
+    ///     .with_base_url("https://api.openai.com/v1")
+    ///     .with_store(false);
+    /// # Ok::<(), std::env::VarError>(())
+    /// ```
     #[must_use]
     pub fn with_store(mut self, store: bool) -> Self {
         self.store = Some(store);
@@ -579,19 +594,15 @@ fn convert_output_item(item: OutputItem) -> Result<Vec<AssistantBlock>, Generati
             let arguments: serde_json::Value = serde_json::from_str(&call.arguments)
                 .unwrap_or_else(|err| {
                     tracing::warn!(
-                        error = %err,
-                        raw_arguments = call.arguments,
+                        line = err.line(),
+                        column = err.column(),
                         "Failed to parse tool call arguments as JSON, falling back to Null"
                     );
                     serde_json::Value::Null
                 });
 
             if call.id.is_none() {
-                tracing::warn!(
-                    call_id = call.call_id,
-                    function = call.name,
-                    "OpenAI function call is missing an item ID"
-                );
+                tracing::warn!("OpenAI function call is missing an item ID");
             }
 
             Ok(vec![AssistantBlock::ToolCall(ToolCall {
@@ -627,9 +638,8 @@ fn convert_output_item(item: OutputItem) -> Result<Vec<AssistantBlock>, Generati
         }
         // Other output item types (file search, web search, computer use, etc.)
         // are not mapped to Polaris types yet.
-        other => {
+        _ => {
             tracing::warn!(
-                item = ?other,
                 "Dropping unsupported OpenAI output item type during response conversion"
             );
             Ok(vec![])
