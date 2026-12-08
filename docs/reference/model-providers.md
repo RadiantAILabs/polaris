@@ -317,9 +317,21 @@ let provider = AnthropicProvider::new(api_key)
 
 ## OpenAI and compatible servers
 
-`OpenAiProvider` talks to the OpenAI Responses API. It also works with other servers that implement the same API, which often send slightly different events.
+`OpenAiProvider` sends requests to the OpenAI Responses API or a compatible server.
 
-**Select another server.** Set the `OPENAI_BASE_URL` environment variable to the server's base URL (for example `http://localhost:8000/v1`) before the provider is created. `OpenAiProvider::new` and `OpenAiPlugin::from_env` read it, and the API key you pass is sent to that server. There is no builder method for the URL.
+**Select a server.** Call `with_base_url` on the plugin or provider to override `OPENAI_BASE_URL` in code. The configured server receives the API key. The builder accepts a base URL with or without a trailing slash.
+
+**Choose response storage.** Use `with_store(false)` to send `"store": false` on both generation and streaming. Omit the setting to use the server's storage default.
+
+```rust
+let plugin = OpenAiPlugin::from_env("OPENAI_API_KEY")
+    .with_base_url("https://api.openai.com/v1")
+    .with_store(false);
+```
+
+For multi-turn reasoning with storage disabled, Polaris replays reasoning item IDs and does not retain encrypted reasoning content. Compatibility with OpenAI tool or reasoning follow-ups that depend on those items is unverified. The setting controls saved Responses objects. Application logging and the API project's retention policy are separate controls.
+
+**Response limits.** Generation accepts up to 16 MiB per response. Streaming enforces a 16 MiB event limit and separate bounds on buffered tool arguments, refusal text and item bookkeeping (up to 1,024 tracked items). Error response bodies are capped at 1 MiB. A stream reports a transport failure to the caller and ends without resubmitting the request.
 
 - **Missing fields are filled in.** Each event is read as raw JSON first. Fields the provider does not use, or can work out, get a default, such as `sequence_number`, `item_id`, `annotations`, `content_index`, `summary_index`, usage details (missing token counts become 0), response metadata, and `output_index` (taken from the item ID, or the most recent item). A field the provider needs and cannot work out, such as the text of a text delta, still fails with `GenerationError::Json`. The stream fails with `GenerationError::InvalidResponse` if an event is not a JSON object or has no `type`.
 - **Event types the provider does not use are skipped** before they are parsed, so an unknown or unusual event cannot fail the stream.

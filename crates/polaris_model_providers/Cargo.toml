@@ -21,7 +21,7 @@ workspace = true
 [features]
 default = ["anthropic"]
 anthropic = []
-openai = ["dep:async-openai"]
+openai = ["dep:async-openai", "dep:backoff", "dep:futures-util", "reqwest/query"]
 # Chat Completions provider. Uses only the HTTP and JSON dependencies every
 # provider already has, so it adds no dependency.
 chat-completions = []
@@ -41,8 +41,8 @@ bedrock = [
 dashboard = ["polaris_models/dashboard"]
 
 [dependencies]
-polaris_models = { path = "../polaris_models", version = "=0.9.3" }
-polaris_system = { path = "../polaris_system", version = "=0.9.3" }
+polaris_models = { path = "../polaris_models", version = "=0.9.4" }
+polaris_system = { path = "../polaris_system", version = "=0.9.4" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.13.1", features = ["json", "stream", "blocking"] }
@@ -55,6 +55,7 @@ dirs = "6.0"
 parking_lot = "0.12"
 
 # OpenAI dependencies
+backoff = { version = "0.4", optional = true, features = ["tokio"] }
 async-openai = { version = "0.33", optional = true, default-features = false, features = [
     "rustls",
     "responses",
