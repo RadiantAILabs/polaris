@@ -715,24 +715,21 @@ async fn response_warnings_do_not_log_model_content() {
 
     // The fallbacks still apply: Null arguments, and the dropped item adds no block.
     let [AssistantBlock::ToolCall(call)] = response.content.as_slice() else {
-        panic!(
-            "expected exactly the function call, got {:?}",
-            response.content
-        );
+        panic!("expected exactly one function call");
     };
-    assert_eq!(call.function.arguments, Value::Null);
+    assert!(call.function.arguments.is_null());
 
     let events = log.0.lock().expect("event log lock");
-    let warnings: Vec<_> = events
+    let warning_count = events
         .iter()
         .filter(|(level, text)| {
             *level == tracing::Level::WARN && text.starts_with("polaris_model_providers")
         })
-        .collect();
-    assert_eq!(warnings.len(), 3, "{events:?}");
+        .count();
+    assert_eq!(warning_count, 3);
     for (_, text) in events.iter() {
         for secret in [SECRET_ARGUMENTS, SECRET_ITEM_INPUT] {
-            assert!(!text.contains(secret), "{secret} leaked into a log: {text}");
+            assert!(!text.contains(secret), "warning contained model output");
         }
     }
 }
