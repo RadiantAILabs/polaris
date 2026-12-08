@@ -75,6 +75,8 @@ use polaris_system::plugin::{Extends, Plugin};
 /// ```
 pub struct OpenAiPlugin {
     api_key: String,
+    base_url: Option<String>,
+    store: Option<bool>,
     pricing: PriceStore,
 }
 
@@ -85,6 +87,8 @@ impl OpenAiPlugin {
     fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
+            base_url: None,
+            store: None,
             pricing: PriceStore::builtin(),
         }
     }
@@ -100,6 +104,21 @@ impl OpenAiPlugin {
             panic!("Environment variable {env_var} for OpenAiPlugin not set. Please set it to your OpenAI API key.");
         });
         Self::new(api_key)
+    }
+
+    /// Sets the Responses API base URL, overriding `OPENAI_BASE_URL`.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Sets the Responses API `store` field for generation and streaming.
+    /// Leaving this unset lets the server apply its default.
+    #[must_use]
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Sets the price store the registered provider reports costs from
@@ -136,17 +155,24 @@ impl OpenAiPlugin {
 #[plugin(id = "polaris::provider::openai", version = "0.0.1")]
 impl Plugin for OpenAiPlugin {
     fn build(&self, mut registry: Extends<ModelRegistry>) {
-        registry.register_llm_provider(
-            OpenAiProvider::new(self.api_key.clone()).with_pricing_store(self.pricing.clone()),
-        );
+        let mut provider =
+            OpenAiProvider::new(self.api_key.clone()).with_pricing_store(self.pricing.clone());
+        if let Some(base_url) = &self.base_url {
+            provider = provider.with_base_url(base_url);
+        }
+        if let Some(store) = self.store {
+            provider = provider.with_store(store);
+        }
+        registry.register_llm_provider(provider);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::OpenAiPlugin;
+    use crate::openai::provider::server_tests::{Server as ResponsesServer, within};
     use crate::pricing::PriceStore;
-    use polaris_models::llm::ModelPricing;
+    use polaris_models::llm::{LlmRequest, Message, ModelPricing};
     use polaris_models::{ModelRegistry, ModelsPlugin};
     use polaris_system::server::Server;
 
@@ -201,6 +227,40 @@ mod tests {
         registry
             .llm("openai/gpt-5.5")
             .expect("openai/<model> should resolve through the registry");
+    }
+
+    #[tokio::test]
+    async fn registered_provider_posts_with_the_selected_response_storage_policy() {
+        for store in [None, Some(false), Some(true)] {
+            let mut backend = ResponsesServer::json_response().await;
+            let mut plugin = OpenAiPlugin::new("test-key").with_base_url(&backend.base_url);
+            if let Some(value) = store {
+                plugin = plugin.with_store(value);
+            }
+            let server = server_with(plugin).await;
+            let provider = server
+                .get_global::<ModelRegistry>()
+                .unwrap()
+                .llm_provider("openai")
+                .unwrap();
+            assert_eq!(
+                provider.endpoint().as_deref(),
+                Some(backend.base_url.as_str())
+            );
+            let request = LlmRequest {
+                messages: vec![Message::user("Hello")],
+                ..Default::default()
+            };
+            within(provider.generate("compatible-model", request))
+                .await
+                .expect("registered provider should reach the local Responses endpoint");
+            let body = backend.request_body().await;
+            assert_eq!(
+                body.get("store").cloned(),
+                store.map(serde_json::Value::Bool),
+                "{body}"
+            );
+        }
     }
 
     /// With no `with_pricing_store`, the registered provider prices from the

@@ -317,6 +317,12 @@ let provider = AnthropicProvider::new(api_key)
 
 ## OpenAI and compatible servers
 
+Use `OpenAiPlugin::from_env("OPENAI_API_KEY").with_base_url("https://api.openai.com/v1").with_store(false)`
+to send both generation and streaming requests to the direct OpenAI Responses API
+with `"store": false`. The explicit URL takes precedence over `OPENAI_BASE_URL`.
+By default Polaris omits the `store` field. These builders are also available on
+`OpenAiProvider` for applications constructing a provider directly.
+
 `OpenAiProvider` talks to the OpenAI Responses API. It also works with other servers that implement the same API, which often send slightly different events.
 
 **Select another server.** Set the `OPENAI_BASE_URL` environment variable to the server's base URL (for example `http://localhost:8000/v1`) before the provider is created. `OpenAiProvider::new` and `OpenAiPlugin::from_env` read it, and the API key you pass is sent to that server. There is no builder method for the URL.

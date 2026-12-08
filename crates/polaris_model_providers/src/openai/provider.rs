@@ -28,6 +28,7 @@ use std::collections::{HashMap, VecDeque};
 pub struct OpenAiProvider {
     client: async_openai::Client<OpenAIConfig>,
     pricing: PriceStore,
+    store: Option<bool>,
 }
 
 impl OpenAiProvider {
@@ -43,7 +44,24 @@ impl OpenAiProvider {
         Self {
             client: async_openai::Client::with_config(config),
             pricing: PriceStore::builtin(),
+            store: None,
         }
+    }
+
+    /// Sets the Responses API base URL, overriding the SDK's environment default.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let config = self.client.config().clone().with_api_base(base_url);
+        self.client = async_openai::Client::with_config(config);
+        self
+    }
+
+    /// Sets the Responses API `store` field for generation and streaming.
+    /// By default the field is omitted and the server applies its own default.
+    #[must_use]
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Replaces this provider's price store (default: [`PriceStore::builtin`]).
@@ -107,7 +125,7 @@ impl LlmProvider for OpenAiProvider {
         model: &str,
         request: LlmRequest,
     ) -> Result<LlmResponse, GenerationError> {
-        let body = request_body(model, &request, false)?;
+        let body = request_body(model, &request, false, self.store)?;
         // Parse the raw JSON leniently, so servers other than `OpenAI` that
         // leave out optional-in-practice fields still work.
         let raw: serde_json::Value = self
@@ -137,7 +155,7 @@ impl LlmProvider for OpenAiProvider {
     /// Returns [`GenerationError::Json`] if required event fields cannot be parsed.
     async fn stream(&self, model: &str, request: LlmRequest) -> Result<LlmStream, GenerationError> {
         // The raw-JSON (`byot`) call does not set the stream flag itself.
-        let body = request_body(model, &request, true)?;
+        let body = request_body(model, &request, true, self.store)?;
         let raw_stream = self
             .client
             .responses()
@@ -173,8 +191,10 @@ fn request_body(
     model: &str,
     request: &LlmRequest,
     stream: bool,
+    store: Option<bool>,
 ) -> Result<serde_json::Value, GenerationError> {
     let mut create_response = convert_request(model, request)?;
+    create_response.store = store;
     if stream {
         create_response.stream = Some(true);
     }
@@ -1134,7 +1154,7 @@ pub(crate) fn convert_error(err: OpenAIError) -> GenerationError {
 }
 
 #[cfg(test)]
-mod server_tests;
+pub(super) mod server_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1179,18 +1199,7 @@ mod tests {
 
     #[test]
     fn endpoint_returns_the_configured_api_base() {
-        // `endpoint()` surfaces the client's `api_base` so tracing can record it
-        // as `server.address`. Build the provider with an explicit, non-default
-        // base so the assertion is concrete and independent of the
-        // `OPENAI_BASE_URL` env var that `OpenAIConfig::new()` would otherwise
-        // read.
-        let config = OpenAIConfig::new()
-            .with_api_key("test-key")
-            .with_api_base("https://proxy.example.com/v1");
-        let provider = OpenAiProvider {
-            client: async_openai::Client::with_config(config),
-            pricing: fallback_only_pricing_store(),
-        };
+        let provider = OpenAiProvider::new("test-key").with_base_url("https://proxy.example.com/v1");
         assert_eq!(
             provider.endpoint(),
             Some("https://proxy.example.com/v1".to_string()),
@@ -1254,10 +1263,10 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::Medium),
             ..Default::default()
         };
-        let plain = request_body("gpt-5.5", &request, false).unwrap();
+        let plain = request_body("gpt-5.5", &request, false, None).unwrap();
         assert_eq!(plain["reasoning"]["effort"], "medium");
         assert!(plain.get("stream").is_none(), "{plain}");
-        let streaming = request_body("gpt-5.5", &request, true).unwrap();
+        let streaming = request_body("gpt-5.5", &request, true, None).unwrap();
         assert_eq!(streaming["reasoning"]["effort"], "medium");
         assert_eq!(streaming["stream"], true);
     }
