@@ -11,15 +11,15 @@ use tokio::task::JoinHandle;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-async fn within<T>(future: impl Future<Output = T>) -> T {
+pub(in crate::openai) async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(TIMEOUT, future)
         .await
         .expect("timed out waiting on the loopback server or provider")
 }
 
 /// Serves one canned response and records the complete JSON request body.
-struct Server {
-    base_url: String,
+pub(in crate::openai) struct Server {
+    pub(in crate::openai) base_url: String,
     task: JoinHandle<Value>,
 }
 
@@ -44,23 +44,20 @@ impl Server {
             request
         }));
         Self {
-            base_url: format!("http://{addr}"),
+            base_url: format!("http://{addr}/v1"),
             task,
         }
     }
 
-    fn provider(&self) -> OpenAiProvider {
-        OpenAiProvider {
-            client: async_openai::Client::with_config(
-                OpenAIConfig::new()
-                    .with_api_key("test")
-                    .with_api_base(&self.base_url),
-            ),
-            pricing: PriceStore::builtin(),
-        }
+    pub(in crate::openai) async fn json_response() -> Self {
+        Self::start("application/json", sparse_text_response().to_string()).await
     }
 
-    async fn request_body(&mut self) -> Value {
+    fn provider(&self) -> OpenAiProvider {
+        OpenAiProvider::new("test").with_base_url(&self.base_url)
+    }
+
+    pub(in crate::openai) async fn request_body(&mut self) -> Value {
         within(&mut self.task)
             .await
             .expect("loopback server task should not panic")
@@ -83,7 +80,7 @@ async fn read_request_body(socket: &mut TcpStream) -> Value {
     };
     let headers = core::str::from_utf8(&received[..body_start]).expect("headers should be UTF-8");
     assert!(
-        headers.starts_with("POST /responses HTTP/1.1\r\n"),
+        headers.starts_with("POST /v1/responses HTTP/1.1\r\n"),
         "{headers}"
     );
     let content_length: usize = headers
@@ -131,7 +128,7 @@ fn sparse_text_response() -> Value {
 }
 
 async fn assert_tool_result_round_trip(status: ToolResultStatus) {
-    let mut server = Server::start("application/json", sparse_text_response().to_string()).await;
+    let mut server = Server::json_response().await;
     let provider = server.provider();
     let mut call = ToolCall::new("fc_weather", "get_weather", json!({ "city": "Oslo" }));
     call.call_id = Some("call_weather".to_owned());
@@ -208,8 +205,7 @@ async fn generate_sends_every_reasoning_effort_as_written() {
         (ReasoningEffort::Max, "max"),
         (ReasoningEffort::Other("ultra".to_owned()), "ultra"),
     ] {
-        let mut server =
-            Server::start("application/json", sparse_text_response().to_string()).await;
+        let mut server = Server::json_response().await;
         let provider = server.provider();
         within(provider.generate(
             "compatible-model",
@@ -233,7 +229,7 @@ async fn generate_sends_every_reasoning_effort_as_written() {
 
 #[tokio::test]
 async fn generate_without_reasoning_effort_sends_no_reasoning_object() {
-    let mut server = Server::start("application/json", sparse_text_response().to_string()).await;
+    let mut server = Server::json_response().await;
     let provider = server.provider();
     within(provider.generate(
         "compatible-model",
@@ -251,7 +247,7 @@ async fn generate_without_reasoning_effort_sends_no_reasoning_object() {
 
 #[tokio::test]
 async fn generate_accepts_sparse_response_over_http() {
-    let mut server = Server::start("application/json", sparse_text_response().to_string()).await;
+    let mut server = Server::json_response().await;
     let provider = server.provider();
     let response = within(provider.generate(
         "compatible-model",
@@ -280,6 +276,7 @@ async fn generate_accepts_sparse_response_over_http() {
         }
     );
     let body = server.request_body().await;
+    assert!(body.get("store").is_none(), "{body}");
     assert_eq!(body["model"], "compatible-model", "{body}");
 }
 
@@ -402,5 +399,25 @@ async fn stream_accepts_sparse_sse_and_requests_streaming() {
     );
     let body = server.request_body().await;
     assert_eq!(body["stream"], true, "{body}");
+    assert!(body.get("store").is_none(), "{body}");
     assert_eq!(body["model"], "compatible-model", "{body}");
+}
+
+#[tokio::test]
+async fn stream_sends_the_configured_response_storage_flag() {
+    for store in [false, true] {
+        let mut server = Server::start("text/event-stream", "data: [DONE]\n\n".to_owned()).await;
+        let provider = server.provider().with_store(store);
+        let request = LlmRequest {
+            messages: vec![Message::user("Hello")],
+            ..Default::default()
+        };
+        let stream = within(provider.stream("compatible-model", request))
+            .await
+            .expect("stream request should succeed");
+        within(stream.collect::<Vec<_>>()).await;
+        let body = server.request_body().await;
+        assert_eq!(body["store"], store, "{body}");
+        assert_eq!(body["stream"], true, "{body}");
+    }
 }
